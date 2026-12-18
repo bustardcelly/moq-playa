@@ -88,6 +88,9 @@ function createMockAdapter(): MoqtConnection & {
     requestUpdate: vi.fn(async () => varint(nextRequestId++)),
     unsubscribe: vi.fn(async () => {}),
     fetch: vi.fn(async () => varint(nextRequestId++)),
+    joiningFetch: vi.fn(async (options: Parameters<MoqtConnection['joiningFetch']>[0]) => {
+      const id = varint(nextRequestId++); options.onRequestId?.(id); return id;
+    }),
     fetchCancel: vi.fn(async () => {}),
     // Mirrors the real contract: the pre-send ownership hook fires between
     // request-ID allocation and wire emission, so a caller can register before
@@ -738,15 +741,31 @@ describe('MoqtPlayer', () => {
     );
   });
 
+  it('destroys after a fatal error on an already closed mock session', async () => {
+    const adapter = createMockAdapter(), player = new MoqtPlayer(createConfig(adapter));
+    const loading = player.load();
+    await resolveConnect(adapter);
+    // Model a post-close error with no subsequent onClose callback.
+    (adapter.session as unknown as { state: string }).state = 'closed';
+    adapter._triggerError(new MoqtConnectionError('transport lost', { errorSource: 'transport', isFatal: true }));
+    await expect(loading).rejects.toThrow('during establishment');
+    let destroyed = false;
+    const destruction = player.destroy().then(() => { destroyed = true; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(destroyed).toBe(true);
+    await destruction;
+  });
+
   it('emits session_closed when adapter closes', async () => {
     const adapter = createMockAdapter();
     const player = new MoqtPlayer(createConfig(adapter));
     const fn = vi.fn();
     player.on('session_closed', fn);
-    player.load();
+    const loading = player.load();
     await resolveConnect(adapter);
 
     adapter._triggerClose(0, 'clean close');
+    await expect(loading).rejects.toThrow('during establishment');
 
     expect(fn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -5076,7 +5095,7 @@ describe('MoqtPlayer', () => {
       expect(errors[0].error.severity).toBe('fatal');
     });
 
-    it('maps MoqtConnectionError errorSource "control" to CONTROL_STREAM_LOST code', async () => {
+    it.each([true, false])('maps control error fatality %s to its connection code', async isFatal => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -5087,10 +5106,10 @@ describe('MoqtPlayer', () => {
       player.on('error', (e) => errors.push(e));
 
       adapter._triggerError(new MoqtConnectionError('control stream error', {
-        errorSource: 'control',
+        errorSource: 'control', isFatal,
       }));
 
-      expect(errors[0].error.code).toBe(0x1000); // CONTROL_STREAM_LOST
+      expect(errors[0].error.code).toBe(isFatal ? 0x1000 : 0x1006);
     });
 
     it('maps MoqtConnectionError errorSource "data" to DATA_STREAM_RESET code', async () => {
@@ -8742,7 +8761,7 @@ describe('MoqtPlayer', () => {
     });
 
     /** Helper: load player with multi-track catalog. */
-    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>) {
+    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>, catalog = MULTITRACK_CATALOG_JSON) {
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
       await resolveConnect(adapter);
@@ -8756,7 +8775,7 @@ describe('MoqtPlayer', () => {
         groupId: varint(0),
         subgroupId: varint(0),
         objectId: varint(0),
-        payload: new TextEncoder().encode(MULTITRACK_CATALOG_JSON),
+        payload: new TextEncoder().encode(catalog),
       } as MoqtObject);
 
       await new Promise(r => setTimeout(r, 0));
@@ -8927,6 +8946,34 @@ describe('MoqtPlayer', () => {
       expect(switchedFn).not.toHaveBeenCalled();
 
       await player.destroy();
+    });
+
+    it.each([
+      {
+        packaging: 'x-custom',
+        locmafVersion: undefined,
+        message: 'unsupported packaging "x-custom" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)',
+      },
+      {
+        packaging: 'locmaf',
+        locmafVersion: '99.0',
+        message: 'unsupported locmafVersion "99.0" (LOCMAF §5)',
+      },
+    ])('selectVideoTrack() reports the unsupported $packaging reason', async ({ packaging, locmafVersion, message }) => {
+      // Exercise public selection with a parsed catalog and the transport double.
+      const catalog = JSON.parse(MULTITRACK_CATALOG_JSON);
+      catalog.tracks.push({ ...catalog.tracks[0], name: 'unsupported', packaging, locmafVersion });
+      const adapter = createMockAdapter();
+      const player = await loadMultitrack(adapter, JSON.stringify(catalog));
+      try {
+        const subscriptions = adapter.subscribe.mock.calls.length;
+        await expect(player.selectVideoTrack('unsupported')).rejects.toThrow(
+          `Cannot switch to "unsupported": ${message}`,
+        );
+        expect(adapter.subscribe.mock.calls).toHaveLength(subscriptions);
+      } finally {
+        await player.destroy();
+      }
     });
 
     it('selectVideoTrack() throws for unknown track name', async () => {
@@ -10810,10 +10857,10 @@ describe('MoqtPlayer', () => {
       // Populate a 3-track ladder
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
-          { name: 'v2', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
-          { name: 'v3', role: 'video', altGroup: 1, codec: 'avc1.64000d', bitrate: 250_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v2', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
+          { name: 'v3', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64000d', bitrate: 250_000 },
         ],
       } as any, {});
 
@@ -10886,9 +10933,9 @@ describe('MoqtPlayer', () => {
       });
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
-          { name: 'v2', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v2', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
         ],
       } as any, {});
 
@@ -10918,8 +10965,8 @@ describe('MoqtPlayer', () => {
       });
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
         ],
       } as any, {});
 
@@ -12009,7 +12056,7 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await player.destroy();
   });
 
-  it('a degraded candidate error does not abort the migration', async () => {
+  it.each(['data', 'control'] as const)('a degraded %s candidate error does not abort the migration', async errorSource => {
     const a1 = createMockAdapter();
     a1.draftVersion = 16;
     const player = new MoqtPlayer(createConfig(a1));
@@ -12025,18 +12072,20 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
 
     const errorFn = vi.fn();
-    player.on('session_error', errorFn);
+    player.on('error', errorFn);
 
     // A degraded (data-stream) error on the candidate — e.g. a subgroup reset —
     // must NOT abort the migration, but IS relevant to the session about to become
     // current, so it is STAGED (not emitted yet).
-    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource: 'data' }));
+    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource, isFatal: false }));
     expect(errorFn).not.toHaveBeenCalled(); // deferred, not emitted during establishment
 
     await completeHeldReplacement(a2, sub, 7n);
     await expect(m).resolves.toBeUndefined();
     expect((player as unknown as { connection: unknown }).connection).toBe(a2);
-    expect(errorFn).toHaveBeenCalled(); // the staged diagnostic emits AFTER commit
+    expect(errorFn).toHaveBeenCalledWith(expect.objectContaining({ error: expect.objectContaining({
+      severity: 'degraded', code: errorSource === 'control' ? 0x1006 : 0x1001,
+    }) }));
     await player.destroy();
   });
 
@@ -12176,6 +12225,49 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     expect(a2.onObject).toBeDefined();
     const pending = (player as unknown as { pendingObjectsByAlias: Map<bigint, unknown[]> }).pendingObjectsByAlias;
     expect(pending.has(999n)).toBe(false); // never re-buffered for the closed session
+    await player.destroy();
+  });
+
+  it('a request failure during committed drain preserves migration', async () => {
+    const a1 = createMockAdapter();
+    a1.draftVersion = 16;
+    const player = new MoqtPlayer(createConfig(a1));
+    const loadPromise = player.load();
+    await resolveConnect(a1);
+    await loadPromise;
+
+    const a2 = createMockAdapter();
+    a2.draftVersion = 18;
+    a2.close = vi.fn(async () => {});
+    const sub = holdSubscribe(a2);
+    const m = player.migrate(a2 as unknown as MoqtConnection);
+    await resolveConnect(a2);
+    await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
+
+    const errors: Array<{ severity: string; code: number }> = [];
+    player.on('error', event => errors.push(event.error));
+    const migrated = vi.fn();
+    player.on('session_migrated', migrated);
+
+    const mgr = mgrOf(player) as unknown as { registerTrack: (a: bigint, n: string, t: string) => void; routeObject: (...a: unknown[]) => unknown };
+    // Staged on the alias the REPLACEMENT binds for video (its catalog is 7,
+    // video 8): adoption installs the prepared registrations and drops the
+    // retired session's, so an old-session alias would no longer route.
+    const obj = (alias: bigint): MoqtObject => ({ publisherPriority: 128,
+      kind: 'data', trackAlias: varint(alias),
+      groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+      extensions: new Uint8Array(0), payload: new Uint8Array([0x00]),
+    } as MoqtObject);
+    a2.onObject?.(9n, obj(8n));
+    a2.onObject?.(10n, obj(8n));
+    let routeCalls = 0;
+    vi.spyOn(mgr, 'routeObject').mockImplementation(() => { routeCalls++; a2._triggerError(new MoqtConnectionError('request reset during drain', { errorSource: 'control', isFatal: false })); });
+
+    await completeHeldReplacement(a2, sub, 7n);
+    await expect(m).resolves.toBeUndefined();
+    expect(migrated).toHaveBeenCalledOnce();
+    expect(routeCalls).toBe(2);
+    expect(errors).toContainEqual(expect.objectContaining({ severity: 'degraded', code: 0x1006 }));
     await player.destroy();
   });
 
@@ -12564,6 +12656,88 @@ describe('MSE gap-jump escalation and wiring', () => {
     await player.destroy();
   });
 
+  it('counts each performed playhead watchdog action once with its public fields', async () => {
+    const { player, mockMs } = await cmafPlayer();
+    const events: unknown[] = [];
+    player.on('recovery_action', e => events.push(e));
+    try {
+      expect(typeof mockMs.onPlayheadRecovery).toBe('function');
+      expect(mockMs.onWedge).toBeUndefined(); // concrete adapter diagnostic belongs to its caller
+      const actions = [
+        { rung: 1, method: 'nudge' }, { rung: 1, method: 'seek' },
+        { rung: 2, method: 'pulse' }, { rung: 3, method: 'seek' },
+      ];
+      for (const [index, action] of actions.entries()) {
+        mockMs.onPlayheadRecovery(action);
+        expect(player.stats.recoveryActionCount).toBe(index + 1);
+        expect(events[index]).toEqual({ type: 'recovery_action', action: { type: 'playhead_recovery', ...action } });
+      }
+      mockMs.onGapJump({ from: 1, to: 2, holeSec: 1, waitedMs: 2000, bufferedRanges: '' });
+      expect(player.stats.recoveryActionCount).toBe(actions.length);
+      expect(events).toHaveLength(actions.length);
+      expect(player.stats.gapJumpCount).toBe(1);
+    } finally { await player.destroy(); }
+  });
+
+  describe('MSE stall downshift recovery accounting', () => {
+    it.each(['resolved', 'rejected'] as const)('counts each issued downshift once when %s', async (outcome) => {
+      const { player, mockMs } = await cmafPlayer();
+      const internal = player as any;
+      internal.qualityController = { peekLowerVideoQuality: vi.fn(() => ({ name: 'lower' })) };
+      internal.bufferAbrController = {};
+      const select = vi.spyOn(player, 'selectVideoTrack').mockImplementation(() =>
+        outcome === 'rejected' ? Promise.reject(new Error('switch failed')) : Promise.resolve());
+      const events: unknown[] = [];
+      player.on('recovery_action', e => events.push(e));
+      try {
+        for (let issued = 1; issued <= 2; issued++) {
+          mockMs.onStall(300);
+          await Promise.resolve(); // rejection handling must not undo issued-action accounting
+          expect(select).toHaveBeenCalledTimes(issued);
+          expect(select).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'lower' }), 'recovery', 'downshift');
+          expect(player.stats.recoveryActionCount).toBe(issued);
+          expect(events).toEqual(Array.from({ length: issued }, () => ({
+            type: 'recovery_action', action: { type: 'reduce_quality', reason: 'stall' },
+          })));
+        }
+      } finally {
+        await player.destroy();
+      }
+    });
+
+    it.each(['no lower track', 'pending switch', 'switch in progress', 'startup pending',
+      'seek preparing', 'media selection', 'ownership lost', 'media-gap'] as const)(
+      'does not count or issue a downshift: %s', async (guard) => {
+        const { player, mockMs } = await cmafPlayer();
+        const internal = player as any;
+        const peek = vi.fn(() => guard === 'no lower track' ? null : { name: 'lower' });
+        internal.qualityController = { peekLowerVideoQuality: peek };
+        internal.bufferAbrController = {};
+        const select = vi.spyOn(player, 'selectVideoTrack').mockResolvedValue(undefined);
+        const events: unknown[] = [];
+        player.on('recovery_action', e => events.push(e));
+        if (guard === 'pending switch') internal.pendingVideoSwitch = {};
+        if (guard === 'switch in progress') internal.switchInProgress = true;
+        if (guard === 'startup pending') mockMs.isStartupPending = () => true;
+        if (guard === 'seek preparing') internal.preparingMseSeek = {};
+        if (guard === 'media selection') internal.mediaSelection = {};
+        if (guard === 'ownership lost') vi.spyOn(internal, 'mediaRecoveryOwnsConnection').mockReturnValue(false);
+        try {
+          mockMs.onStall(300, guard === 'media-gap' ? 'media-gap' : undefined);
+          expect(select).not.toHaveBeenCalled();
+          expect(player.stats.recoveryActionCount).toBe(0);
+          expect(events).toEqual([]);
+          expect(peek).toHaveBeenCalledTimes(guard === 'no lower track' || guard === 'ownership lost' ? 1 : 0);
+        } finally {
+          internal.pendingVideoSwitch = null;
+          internal.switchInProgress = false;
+          internal.preparingMseSeek = null;
+          internal.mediaSelection = null;
+          await player.destroy();
+        }
+      });
+  });
+
   it('media-gap stalls are counted but exempt from the ABR emergency downshift', async () => {
     const { player, mockMs } = await cmafPlayer();
     const peek = vi.fn(() => null);
@@ -12613,7 +12787,7 @@ describe('MSE gap-jump escalation and wiring', () => {
     const cancel = vi.fn();
     (mockMs as any).cancelStallEpisode = cancel;
     player.play();
-    (player as any).timelineState = { entries: [] };   // seek will reject
+    (player as any).roleTimeline.video = { state: { entries: [] } };   // seek will reject
 
     mockMs.onStall(250);
     await expect(player.seek(1_000)).rejects.toThrow(/timeline/);

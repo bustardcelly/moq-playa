@@ -12,22 +12,27 @@
  */
 
 export { Player } from './player.js';
-export { catToken, AuthorizationError } from '@openmoq/player';
-export type { PlayerAuthorization, AuthorizationToken, AuthorizationProvider, AuthorizationContext, AuthorizationOperation, VideoPresentation, VideoPlaybackQualityStats, VideoPresentationObservation, AudioSelectionOptions, AudioTimelineReference, MediaSelectionOptions, MediaTimelineAnchor, MediaTimelineReference } from '@openmoq/player';
+export { catToken, AuthorizationError, PlayerErrorCode } from '@openmoq/player';
+export type { PlayerAuthorization, AuthorizationToken, AuthorizationProvider, AuthorizationContext, AuthorizationOperation, VideoPresentation, VideoPlaybackQualityStats, VideoPresentationObservation, AudioSelectionOptions, AudioTimelineReference, MediaSelectionOptions, MediaTimelineAnchor, MediaTimelineReference, PlayerErrorCodeValue } from '@openmoq/player';
 export type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState, Program, View } from './types.js';
 export type {
   PlayerEventMap,
   ReadyEvent,
   TimeupdateEvent,
   DurationchangeEvent,
+  LivechangeEvent,
   SeekingEvent,
   SeekedEvent,
   VolumechangeEvent,
   LevelsloadedEvent,
+  LevelschangeEvent,
+  AudiotrackschangeEvent,
   QualitychangeEvent,
+  QualitychangefailedEvent,
   AudiochangeEvent,
   AudiochangefailedEvent,
   StallEvent,
+  UnstallEvent,
   ErrorEvent,
   StatechangeEvent,
 } from './events.js';

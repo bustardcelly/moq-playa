@@ -156,6 +156,22 @@ export class MediaPublisher {
   private videoStreamId: bigint | null = null;
   private audioGroupId: bigint;
 
+  private readonly queueCounts = {
+    video: { objectsDroppedByReason: Object.create(null) as Record<string, number>, objectsDroppedByReasonOverflow: 0, queueOverflowCount: 0 },
+    audio: { objectsDroppedByReason: Object.create(null) as Record<string, number>, objectsDroppedByReasonOverflow: 0, queueOverflowCount: 0 },
+  };
+
+  getStats(kind: 'video' | 'audio') {
+    return { ...structuredClone(this.queueCounts[kind]), objectsQueued: (kind === 'video' ? this.videoQueue : this.audioQueue).length };
+  }
+
+  private drop(kind: 'video' | 'audio', reason: string, count = 1): void {
+    if (!count) return;
+    const stats = this.queueCounts[kind], map = stats.objectsDroppedByReason;
+    if (Object.hasOwn(map, reason) || Object.keys(map).length < 16) map[reason] = (map[reason] ?? 0) + count;
+    else stats.objectsDroppedByReasonOverflow += count;
+  }
+
   private videoFrames = 0;
   private audioChunks = 0;
 
@@ -209,6 +225,7 @@ export class MediaPublisher {
     if (this.videoAlias === alias) return;
     this.videoEpoch++;
     this.videoAlias = alias;
+    this.drop('video', 'alias-change', this.videoQueue.length);
     this.videoQueue.length = 0;
     this.videoContinuityLost = false;
     const streamId = this.videoStreamId;
@@ -219,6 +236,7 @@ export class MediaPublisher {
     if (this.audioAlias === alias) return;
     this.audioEpoch++;
     this.audioAlias = alias;
+    this.drop('audio', 'alias-change', this.audioQueue.length);
     this.audioQueue.length = 0;
     this.audioOverflowing = false;
   }
@@ -238,9 +256,11 @@ export class MediaPublisher {
    * or the video alias is not yet bound (never a stale-alias send).
    */
   publishVideo(data: Uint8Array, meta: VideoChunkMeta): void {
-    if (this.stopped || this.videoAlias === null) return;
+    if (this.stopped || this.videoAlias === null) { this.drop('video', this.stopped ? 'retired' : 'unbound'); return; }
     this.observeCaptureTimestamp('video', meta.timestampUs);
     if (this.videoQueue.length >= this.videoQueueMax) {
+      this.queueCounts.video.queueOverflowCount++;
+      this.drop('video', 'overflow', this.videoQueue.length);
       // Overflow: the queued dependents can never all be delivered in time —
       // continuity is lost. Invalidate the whole backlog and recover at the
       // next keyframe (fresh group, Object 0). Report once per episode.
@@ -252,7 +272,7 @@ export class MediaPublisher {
       }
     }
     if (this.videoContinuityLost) {
-      if (!meta.isKeyframe) return; // dependents are invalid without their base
+      if (!meta.isKeyframe) { this.drop('video', 'dependent'); return; } // dependents are invalid without their base
       this.videoContinuityLost = false;
     }
     this.videoQueue.push({ data, meta });
@@ -261,9 +281,11 @@ export class MediaPublisher {
 
   /** Enqueue one encoded audio chunk (same contract as {@link publishVideo}). */
   publishAudio(data: Uint8Array, meta: AudioChunkMeta): void {
-    if (this.stopped || this.audioAlias === null) return;
+    if (this.stopped || this.audioAlias === null) { this.drop('audio', this.stopped ? 'retired' : 'unbound'); return; }
     this.observeCaptureTimestamp('audio', meta.timestampUs);
     if (this.audioQueue.length >= this.audioQueueMax) {
+      this.queueCounts.audio.queueOverflowCount++;
+      this.drop('audio', 'overflow', 1);
       // Audio chunks are independently decodable — drop the OLDEST to keep
       // the live edge. Report once per overflow episode.
       this.audioQueue.shift();
@@ -285,6 +307,8 @@ export class MediaPublisher {
    */
   retire(): void {
     this.stopped = true;
+    this.drop('video', 'retired', this.videoQueue.length);
+    this.drop('audio', 'retired', this.audioQueue.length);
     this.videoQueue.length = 0;
     this.audioQueue.length = 0;
   }
@@ -465,6 +489,7 @@ export class MediaPublisher {
         this.subgroupOptions(128),
       );
       if (epoch !== this.videoEpoch) {
+        this.drop('video', 'alias-change');
         this.trackClose(streamId);
         return;
       }
@@ -472,7 +497,7 @@ export class MediaPublisher {
     }
     // No open subgroup — either pre-first-keyframe, or the group was retired
     // by a failure. Dependent frames are dropped until the next keyframe.
-    if (this.videoStreamId === null) return;
+    if (this.videoStreamId === null) { this.drop('video', 'dependent'); return; }
 
     const objectId = this.videoObjectId;
     let timelineGroup: { groupId: bigint; mediaPtsMs: number; wallclockMs: number } | null = null;
@@ -522,6 +547,7 @@ export class MediaPublisher {
       this.subgroupOptions(64),
     );
     if (epoch !== this.audioEpoch) {
+      this.drop('audio', 'alias-change');
       this.trackClose(streamId);
       return;
     }

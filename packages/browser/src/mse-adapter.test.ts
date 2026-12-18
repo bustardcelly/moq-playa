@@ -102,7 +102,7 @@ function makeInit(trackId: number, defaultDur: number, handler: 'vide' | 'soun' 
     const mdia = box('mdia', cat(mdhd, hdlr));
     const tkhd = fullBox('tkhd', 0, 0, cat(
         u32(0), u32(0), u32(trackId), u32(0),
-        u32(0), u32(0), new Uint8Array(52),
+        u32(0), u32(0), new Uint8Array(56),
     ));
     const trak = box('trak', cat(tkhd, mdia));
     const moov = box('moov', cat(trak, mvex));
@@ -304,6 +304,9 @@ class MockVideoElement extends MockEventTarget {
             this.seeking = false;              // cleared BEFORE the event, per spec order
             this.fire('seeked');
         });
+    }
+    advancePlayback(seconds: number): void {
+        this._currentTime += seconds;
     }
     readyState = 4;
     error: { code: number; message: string } | null = null;
@@ -845,7 +848,7 @@ describe('MseMediaSource — timeline-owned append integration', () => {
         const initNoTrex = cat(
             box('ftyp', cat(fourcc('iso6'), u32(0), fourcc('iso6'))),
             box('moov', box('trak', cat(
-                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(52))),
+                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(56))),
                 box('mdia', fullBox('hdlr', 0, 0, cat(
                     u32(0), fourcc('vide'),
                     u32(0), u32(0), u32(0), new Uint8Array([0]),
@@ -887,7 +890,7 @@ describe('MseMediaSource — timeline-owned append integration', () => {
         const initNoTrex = cat(
             box('ftyp', cat(fourcc('iso6'), u32(0), fourcc('iso6'))),
             box('moov', box('trak', cat(
-                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(52))),
+                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(56))),
                 box('mdia', fullBox('hdlr', 0, 0, cat(
                     u32(0), fourcc('vide'),
                     u32(0), u32(0), u32(0), new Uint8Array([0]),
@@ -897,7 +900,7 @@ describe('MseMediaSource — timeline-owned append integration', () => {
         const initAudio = cat(
             box('ftyp', cat(fourcc('iso6'), u32(0), fourcc('iso6'))),
             box('moov', box('trak', cat(
-                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(52))),
+                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(56))),
                 box('mdia', fullBox('hdlr', 0, 0, cat(
                     u32(0), fourcc('soun'),
                     u32(0), u32(0), u32(0), new Uint8Array([0]),
@@ -1622,6 +1625,83 @@ describe('MseMediaSource — live-buffer management', () => {
         expect(resyncs).toContain('behind-live');
     });
 
+    it('seekToLiveEdge lands targetAheadSec before the end of the newest range', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 10;
+        video.buffered = makeTimeRanges([[0, 30]]);
+        const resyncs: string[] = [];
+        adapter.onLiveEdgeResync = (r) => resyncs.push(r);
+
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBe(28);
+        expect(resyncs).toEqual(['request']);
+    });
+
+    it('seekToLiveEdge crosses a buffered hole into the newest range', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 16.55;
+        video.buffered = makeTimeRanges([[6.8, 16.6], [21.6, 33.2]]);
+
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBeCloseTo(31.2, 5);
+    });
+
+    it('seekToLiveEdge lands at the start of a newest range shorter than targetAheadSec', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 10;
+        video.buffered = makeTimeRanges([[0, 20], [25, 26]]);
+
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBe(25);
+    });
+
+    it('seekToLiveEdge declines at the live edge and with nothing buffered', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.buffered = makeTimeRanges([[0, 30]]);
+        video.currentTime = 27.97;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.currentTime = 29;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.buffered = makeTimeRanges([]);
+        video.currentTime = 10;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        expect(video.currentTime).toBe(10);
+    });
+
+    it('seekToLiveEdge declines while paused or failed, before startup and after destroy', async () => {
+        const ready = await makeReadyAdapter();
+        ready.video.rejectPlay = true;
+        ready.video.currentTime = 1;
+        ready.video.buffered = makeTimeRanges([[0, 30]]);
+        expect(ready.adapter.seekToLiveEdge()).toBe(false);
+
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 10;
+        video.buffered = makeTimeRanges([[0, 30]]);
+        video.paused = true;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.paused = false;
+        adapter.setPlaybackIntent(false);
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        adapter.setPlaybackIntent(true);
+        video.error = { code: 3, message: 'decode' };
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.error = null;
+        adapter.destroy();
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        expect(video.currentTime).toBe(10);
+        expect(ready.video.currentTime).toBe(1);
+    });
+
+    it('the behind-live chase still ignores newer ranges', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 2;
+        video.buffered = makeTimeRanges([[0, 10], [12, 40]]);
+
+        (adapter as any).maybeChaseLiveEdge();
+        expect(video.currentTime).toBe(2);
+    });
+
     it('QuotaExceededError with played-out media: evicts, retries the SAME chunk once, no error events', async () => {
         const { adapter, video, vsb } = await makePlayingAdapter();
         const errors: Error[] = [];
@@ -1700,6 +1780,60 @@ describe('playhead-wedge watchdog', () => {
         const check = (nowMs: number) => (adapter as any).checkPlayheadWedge(nowMs);
         return { adapter, video, wedges, errors, check };
     }
+
+    it('reports only performed watchdog recoveries after each action, leaving diagnostics intact', () => {
+        const { adapter, video, wedges, errors, check } = wedgeSetup();
+        const actions: unknown[] = [];
+        const positions: number[] = [], playCalls: number[] = [];
+        (adapter as any).onPlayheadRecovery = (info: unknown) => {
+            actions.push(info); positions.push(video.currentTime); playCalls.push(video.playCalls);
+        };
+        check(0); check(1_000); check(3_600);
+        expect(actions).toEqual([{ rung: 1, method: 'nudge' }]);
+        check(4_600); check(6_300);
+        expect(actions).toHaveLength(2);
+        check(7_300); check(9_000);
+        expect(actions).toEqual([
+            { rung: 1, method: 'nudge' }, { rung: 2, method: 'pulse' }, { rung: 3, method: 'seek' },
+        ]);
+        check(10_000); check(11_700);
+        expect(positions).toEqual([10.1, 10.1, 23]);
+        expect(playCalls).toEqual([0, 1, 1]);
+        expect(actions).toHaveLength(3); // fatal rung 4 is not a recovery action
+        expect(errors).toHaveLength(1);
+        expect(wedges.map(w => w.rung)).toEqual([1, 2, 3, 4]);
+        adapter.destroy();
+        expect((adapter as any).onPlayheadRecovery).toBeNull();
+    });
+
+    it.each([1, 2, 3])('does not report rung %s when diagnostics invalidate recovery', rung => {
+        const { adapter, video, wedges, check } = wedgeSetup();
+        const action = vi.fn();
+        (adapter as any).onPlayheadRecovery = action;
+        check(0); check(1_000);
+        (adapter as any).wedgeRung = rung - 1;
+        adapter.onWedge = info => { wedges.push(info); video.paused = true; };
+        check(3_600);
+        expect(wedges.map(w => w.rung)).toEqual([rung]);
+        expect(action).not.toHaveBeenCalled();
+        expect(video.currentTime).toBe(10);
+        adapter.destroy();
+    });
+
+    it.each([[1, 0.05], [1, 0.01], [3, 1]])('does not report non-acting rung %s with %ss ahead', (rung, ahead) => {
+        const { adapter, video, wedges, check } = wedgeSetup();
+        const action = vi.fn();
+        (adapter as any).onPlayheadRecovery = action;
+        check(0); check(1_000);
+        const internal = adapter as any;
+        internal.wedgeRung = rung - 1;
+        // Exercise the final target guard independently of detection's coverage floor.
+        internal.fireWedgeRung(3_600, 10, adapter.getVideoPlaybackQuality(), null, false, ahead, false, internal.bufferGen);
+        expect(wedges.map(w => w.rung)).toEqual([rung]);
+        expect(video.currentTime).toBe(10);
+        expect(action).not.toHaveBeenCalled();
+        adapter.destroy();
+    });
 
     it('nudges currentTime +0.1 after the playhead is frozen ~2.5s', () => {
         const { video, wedges, check } = wedgeSetup();
@@ -3464,6 +3598,19 @@ describe('buffered-hole gap-jump', () => {
         expect(stalls[0]!.durationMs).toBeGreaterThanOrEqual(2_000);
     });
 
+    it('a requested live-edge seek disarms a waiting candidate through its seeking event', () => {
+        const { adapter, video, jumps, check } = gapSetup();
+        check(0);
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBe(23);
+        video.fire('seeking');
+        video.currentTime = 19.25;
+        video.seekCount = 0;
+        check(2_100);
+        expect(video.seekCount).toBe(0);
+        expect(jumps).toHaveLength(0);
+    });
+
     it('commit-before-publish: a throwing onStall listener does not prevent the seek or onGapJump', () => {
         const { adapter, video, jumps, check } = gapSetup();
         adapter.onStall = () => { throw new Error('listener bug'); };
@@ -3681,6 +3828,257 @@ describe('buffered-hole gap-jump', () => {
             expect(errors).toHaveLength(0);
             adapter.destroy();
         }
+    });
+
+    describe('pending landing', () => {
+        const ranges: [number, number][] = [[20, 30.25], [31, 31.083], [32, 32.25], [33, 36]];
+
+        function jump(buffered = ranges, ct = 30.24) {
+            const h = gapSetup({ ranges: buffered, ct });
+            const { video, check } = h;
+            video.modelSeekLifecycle = true;
+            video.autoFireSeeked = false;
+            // Ownership, transferred evidence and rate-limit history have no public counters.
+            const state = h.adapter as unknown as {
+                gapLanding: { awaitingSeeking: boolean } | null;
+                gapStallFromLanding: boolean;
+                lastGapJumpAtMs: number;
+                handleWaiting(): void;
+                handleTimeUpdate(): void;
+            };
+            check(0);
+            check(2_100);
+            expect(video.seekCount).toBe(1);
+            expect(video.currentTime).toBeCloseTo(buffered[1]![0] + 0.01, 5);
+            expect(video.seeking).toBe(true);
+            video.fire('seeking');
+            expect(state.gapLanding).not.toBeNull();
+            return { ...h, state };
+        }
+
+        function settle(video: MockVideoElement) {
+            video.seeking = false;
+            video.fire('seeked');
+            video.advancePlayback(0.1);
+        }
+
+        it('moves past a short range only after the jump spacing elapses', () => {
+            const { video, check, errors, stalls } = jump();
+            check(3_100);
+            check(6_100);
+            expect(video.seekCount).toBe(1);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBeCloseTo(32.01, 5);
+            video.fire('seeking');
+            settle(video);
+            video.buffered = makeTimeRanges([[32, 46]]);
+            for (let t = 8_000; t <= 20_000; t += 1_000) {
+                video.advancePlayback(1);
+                check(t);
+            }
+            expect(errors).toEqual([]);
+            expect(video.seekCount).toBe(2);
+            expect(stalls.map(s => s.cause)).toEqual(['media-gap', 'media-gap']);
+        });
+
+        it('gives each successive landing its own deadline', () => {
+            const { video, check, errors } = jump([[20, 30.25], [31, 31.083], [32, 32.075], [33, 36]]);
+            check(3_100);
+            check(7_100);
+            expect(video.currentTime).toBeCloseTo(32.01, 5);
+            video.fire('seeking');
+            check(8_100);
+            check(12_100);
+            expect(errors).toEqual([]);
+            expect(video.seekCount).toBe(3);
+            expect(video.currentTime).toBeCloseTo(33.01, 5);
+            video.fire('seeking');
+            settle(video);
+            check(13_100);
+            check(23_100);
+            expect(errors).toEqual([]);
+        });
+
+        it.each([
+            { kind: 'long range', buffered: [[5, 19.27], [19.78, 25], [25.5, 30]], ct: 19.25 },
+            { kind: 'wide hole ahead', buffered: [[20, 30.25], [31, 31.083], [33.5, 36]], ct: 30.24 },
+        ] satisfies { kind: string; buffered: [number, number][]; ct: number }[])(
+            'fails once at the landing deadline with a $kind', ({ buffered, ct }) => {
+                const { video, check, errors } = jump(buffered, ct);
+                for (let t = 3_100; t < 12_100; t += 1_000) check(t);
+                expect(errors).toEqual([]);
+                check(12_100);
+                expect(errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
+                check(13_100);
+                check(14_000);
+                expect(errors).toHaveLength(1);
+                expect(video.seekCount).toBe(1);
+            });
+
+        it.each([30.24, 32.24])('retires the landing for a user seek to %s', target => {
+            const { video, state, check, errors } = jump();
+            if (target > video.currentTime) check(3_100);
+            video.currentTime = target;
+            video.fire('seeking');
+            for (let t = 4_100; t <= 14_100; t += 1_000) check(t);
+            expect(state.gapLanding).toBeNull();
+            expect(video.seekCount).toBe(2);
+            expect(errors).toEqual([]);
+        });
+
+        it('clears the landing and jump history when a player seek begins', () => {
+            const { adapter, video, state, check, errors } = jump();
+            expect(state.lastGapJumpAtMs).toBe(2_100);
+            video.removeAttribute = name => { if (name === 'src') video.src = ''; };
+            adapter.beginSeek({});
+            expect(state.gapLanding).toBeNull();
+            expect(state.lastGapJumpAtMs).toBe(Number.NEGATIVE_INFINITY);
+            for (let t = 3_100; t <= 14_100; t += 1_000) check(t);
+            expect(video.seekCount).toBe(1);
+            expect(errors).toEqual([]);
+            adapter.destroy();
+        });
+
+        it.each(['event before the check', 'event after the check', 'assignment during the quality read'])(
+            'respects a nearby user seek (%s)', order => {
+                const { adapter, video, state, check, errors } = jump();
+                expect.soft(state.gapLanding?.awaitingSeeking).toBe(false);
+                check(3_100);
+                check(6_100);
+                let readBuffered = false;
+                if (order === 'assignment during the quality read') {
+                    const ranges = video.buffered;
+                    Object.defineProperty(video, 'buffered', { get() {
+                        readBuffered = true;
+                        return ranges;
+                    } });
+                    vi.spyOn(adapter, 'getVideoPlaybackQuality').mockImplementationOnce(() => {
+                        video.currentTime = 31.04;
+                        return null;
+                    });
+                } else {
+                    video.currentTime = 31.04;
+                    if (order === 'event before the check') video.fire('seeking');
+                }
+                check(7_100);
+                expect(readBuffered).toBe(false);
+                expect(video.seekCount).toBe(2);
+                expect(video.currentTime).toBe(31.04);
+                if (order !== 'event before the check') video.fire('seeking');
+                expect.soft(state.gapLanding).toBeNull();
+                for (let t = 8_100; t <= 14_100; t += 1_000) check(t);
+                expect(video.seekCount).toBe(2);
+                expect(errors).toEqual([]);
+            });
+
+        it('discards transferred waiting evidence when the next jump commits', () => {
+            const { video, adapter, state, check, stalls } = jump();
+            state.handleWaiting();
+            check(3_100);
+            check(4_100);
+            expect(state.gapStallFromLanding).toBe(true);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            expect(state.gapStallFromLanding).toBe(false);
+            video.fire('seeking');
+            settle(video);
+            adapter.setPlaybackIntent(false);
+            adapter.setPlaybackIntent(true);
+            state.handleTimeUpdate();
+            expect(stalls.map(s => s.cause)).toEqual(['media-gap', 'media-gap']);
+        });
+
+        it('preserves a user seek during the buffered read', () => {
+            const { video, check } = jump();
+            check(3_100);
+            check(6_100);
+            const ranges = video.buffered;
+            let requested = false;
+            Object.defineProperty(video, 'buffered', { configurable: true, get() {
+                if (!requested) {
+                    requested = true;
+                    video.currentTime = 31.04;
+                }
+                return ranges;
+            } });
+            check(7_100);
+            void video.buffered; // Trigger the same request if the check skipped the read.
+            expect(requested).toBe(true);
+            expect(video.seekCount).toBe(2);
+            video.seeking = false; // The seek settles before its queued event is delivered.
+            check(8_100);
+            video.fire('seeking');
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBe(31.04);
+        });
+
+        it('bounds a second landing with no successor', () => {
+            const { video, check, errors } = jump([[20, 30.25], [31, 31.083], [32, 36]]);
+            check(3_100);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            video.fire('seeking');
+            check(12_100);
+            check(17_099);
+            expect(errors).toEqual([]);
+            check(17_100);
+            expect(errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
+        });
+
+        it('retries from the position reported after a rounded seek', () => {
+            const { video, check, errors } = gapSetup({
+                ranges: [[20, 31.25], [32, 32.083], [33, 36]], ct: 31.24,
+            });
+            video.modelSeekLifecycle = true;
+            video.autoFireSeeked = false;
+            const time = Object.getOwnPropertyDescriptor(MockVideoElement.prototype, 'currentTime')!;
+            Object.defineProperty(video, 'currentTime', {
+                get: time.get!,
+                set(value: number) {
+                    time.set!.call(video, value === 32.01 ? 32.009999 : value);
+                },
+            });
+            check(0);
+            check(2_100);
+            expect(video.currentTime).toBe(32.009999);
+            expect(video.seeking).toBe(true);
+            video.fire('seeking');
+            check(3_100);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBeCloseTo(33.01, 5);
+            video.fire('seeking');
+            expect(errors).toEqual([]);
+        });
+
+        it('preserves a user seek during the final native work check', async () => {
+            const { adapter, video, check } = gapSetup({ ranges, ct: 30.24 });
+            adapter.initialize({ video: { codec: 'avc1.42c01e', initData: makeInit(1, 100) } });
+            currentMs.open();
+            await flush();
+            video.modelSeekLifecycle = true;
+            video.autoFireSeeked = false;
+            check(0);
+            check(2_100);
+            expect(video.seekCount).toBe(1);
+            video.fire('seeking');
+            check(3_100);
+            check(6_100);
+            let reads = 0;
+            Object.defineProperty(currentMs.videoBuffer, 'updating', { configurable: true, get() {
+                if (++reads === 2) video.currentTime = 31.04;
+                return false;
+            } });
+            check(7_100);
+            if (reads < 2) video.currentTime = 31.04; // Same request if the check stopped early.
+            expect(video.seekCount).toBe(2);
+            video.seeking = false;
+            check(8_100);
+            video.fire('seeking');
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBe(31.04);
+        });
     });
 
     it("the adapter's own unsettled landing seek keeps the landing watched (bounded fatal still fires)", () => {

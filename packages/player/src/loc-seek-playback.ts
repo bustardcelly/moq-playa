@@ -113,12 +113,11 @@ interface Options {
   readonly clock: ClockSource;
   readonly borrowed: Readonly<FrameOutputAdapters> | readonly object[];
   readonly tracks: readonly ActorTrack[];
-  readonly location: { readonly groupId: bigint; readonly objectId: bigint };
-  readonly mediaPts: number;
+  /** MSF-02 §7.2: each role's own target entry (Location, media time) and the entries that date its Objects. */
+  readonly index: ReadonlyMap<Role, Pick<LocVideoRolePreparation, 'location' | 'mediaPts' | 'getTimelineEntries'>>;
   readonly targetMs: number;
   readonly requiredPositionMs?: number;
   readonly timestampRounding: 'floor' | 'nearest';
-  readonly getTimelineEntries: () => readonly MediaTimelineEntry[] | null;
   readonly playing: boolean;
   readonly resume?: LocSeekResume;
   /** Internal child graph: independently budgeted video, borrowing only clock mapping. */
@@ -134,12 +133,13 @@ interface Options {
   readonly onGraphRetired: (graph: PreparedFramePipelines) => void;
   readonly isCurrent: () => boolean;
   readonly adopt: (prepared: PreparedFramePipelines) => void;
-  readonly onPosition: (positionMs: number, location: Options['location']) => void;
+  readonly onPosition: (positionMs: number, location: LocVideoRolePreparation['location']) => void;
   readonly onFirstFrame: () => void;
   readonly onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => void;
   readonly onCommand: (command: DecoderCommand) => void;
   readonly onConfiguration: (role: Role, configuration: InstalledDecoderConfiguration) => void;
   readonly onEvent: (role: Role, event: PlaybackEvent) => void;
+  readonly onStallRecovered?: (durationMs: number) => void;
   readonly onDiscard: (input: object, reason: MediaDiscardReason) => void;
   readonly onPageDrained: (role: Role, identity: object) => void;
   readonly onPageError: (role: Role, identity: object, error: Error) => void;
@@ -178,6 +178,7 @@ export class LocSeekPlayback {
   private readonly roles = new Map<Role, RoleState>();
   private readonly audioEpoch = {};
   private audioBoundary: bigint | null = null;
+  private restartingAudio = false;
   private audioOffset = 0n;
   private stopped = false;
   private adopted = false;
@@ -204,12 +205,13 @@ export class LocSeekPlayback {
       const placement = options.resume?.[track.role === 'video' ? 'videoPlacement' : 'audioPlacement'];
       if (options.resume && !placement) throw new Error(`LOC resume lacks ${track.role} placement`);
       const resume = placement && options.resume ? projectLocResumePoint(options.resume.point, placement) : undefined;
+      const index = options.index.get(track.role)!;
       this.roles.set(track.role, { track, input: new LocSeekInput({ role: track.role,
-        ...(track.info.codec ? { codec: track.info.codec } : {}), location: options.location, mediaPts: options.mediaPts,
+        ...(track.info.codec ? { codec: track.info.codec } : {}), location: index.location, mediaPts: index.mediaPts,
         targetMs: options.targetMs, timestampRounding: options.timestampRounding, placementMode: 'indexed-relative',
         ...(resume ? { resume } : {}),
         maxObjects: 512, maxBytes: 8 * 1024 * 1024, onDiscard: options.onDiscard }),
-      group: options.location.groupId, groupClosed: false, prepared: false, prefix: [], samplePrefix: [],
+      group: index.location.groupId, groupClosed: false, prepared: false, prefix: [], samplePrefix: [],
       frameReader: track.info.packaging === 'locmaf' ? new LocmafFrameReader(track.frameInit, frameReadLimits) : null,
       frameConfig: null, page: null, live: null,
       anchor: null, placement: null, resume,
@@ -295,8 +297,7 @@ export class LocSeekPlayback {
         ...[...this.retiringVideos].flatMap(actor => actor.graph?.resources ?? [])];
       const { resume: _resume, ...inherited } = this.options;
       child = new LocSeekPlayback({ ...inherited, tracks: [options.track], borrowed,
-        location: options.location, mediaPts: options.mediaPts, targetMs: options.cutMs, requiredPositionMs: options.cutMs,
-        playing: true, getTimelineEntries: options.getTimelineEntries,
+        index: new Map([['video', options]]), targetMs: options.cutMs, requiredPositionMs: options.cutMs, playing: true,
         videoReplacement: { sync: graph.pipelines.syncController, placement, playbackDelayUs: () => graph.pipelines.getRenderCushionUs?.() ?? 0, onReady: options.onReady },
         isCurrent: current, adopt() {}, onPosition: time => {
           const failures: unknown[] = [];
@@ -410,14 +411,13 @@ export class LocSeekPlayback {
   }
   installedConfiguration(role: Role): InstalledDecoderConfiguration | null { if (role === 'video' && this.activeVideo) return this.activeVideo.installedConfiguration(role); return this.roles.get(role)?.configuration ?? null; }
   isEnding(role: Role): boolean { if (role === 'video' && this.activeVideo) return this.activeVideo.isEnding(role); return this.current() && this.roles.get(role)?.inputEnding === true; }
-  /** Check raw updates before location deduplication can hide a conflicting anchor. */
-  observeTimeline(entries: readonly MediaTimelineEntry[]): void {
+  /** Check raw updates before location deduplication can hide a conflicting anchor.
+   * `roles` are those the updated timeline serves: another role's entry at an equal Location dates a different Object. */
+  observeTimeline(entries: readonly MediaTimelineEntry[], roles: readonly Role[]): void {
     if (!this.current()) return;
     try {
-      this.activeVideo?.observeTimeline(entries);
-      this.preparingVideo?.observeTimeline(entries);
-      for (const actor of this.retiringVideos) actor.observeTimeline(entries);
-      for (const state of this.roles.values()) for (const entry of entries) {
+      for (const actor of roles.includes('video') ? [this.activeVideo, this.preparingVideo, ...this.retiringVideos] : []) actor?.observeTimeline(entries, roles);
+      for (const state of this.roles.values()) if (roles.includes(state.track.role)) for (const entry of entries) {
         const sample = state.indexedSamples.get(JSON.stringify(entry.location));
         if (sample) state.mapping = constrainLocTimelineMapping(state.mapping, sample, entry.mediaPts, this.options.timestampRounding);
       }
@@ -582,7 +582,7 @@ export class LocSeekPlayback {
         this.activateAudio();
         if ((!this.output || this.options.resume?.reference === 'audio') && !this.positioned) {
           const time = this.readPositionMs();
-          if (time !== null) this.reportPosition(time, this.options.location);
+          if (time !== null) this.reportPosition(time, (this.options.index.get('audio') ?? this.options.index.get('video'))!.location);
         }
       }
     } catch (error) { this.fail(error); }
@@ -621,6 +621,35 @@ export class LocSeekPlayback {
       finish();
     } finally { this.changingPlayback = priorTransition; }
   }
+  restartInput(preserveClock = false): void {
+    this.assertCurrent();
+    this.videoCandidate?.cancel();
+    preserveClock ||= [...this.roles.values()].some(state => state.live && !state.inputEnding);
+    this.activeVideo?.restartInput(preserveClock);
+    const roles = [...this.roles.values()].filter(state => !state.live && !state.inputEnding
+      && !(state.track.role === 'video' && this.activeVideo));
+    if (!roles.length || !this.current() || this.frozen) return;
+    const dispatcher = this.graph?.pipelines.commandDispatcher;
+    if (!this.activeVideo) {
+      if (roles.some(state => state.track.role === 'video')) this.output?.restartClock(!preserveClock);
+      else if (!preserveClock) { this.graph?.pipelines.syncController.reset(); this.restartingAudio = true; }
+    }
+    if (roles.length === this.roles.size) {
+      const duration = dispatcher?.flush();
+      if (duration !== undefined) this.options.onStallRecovered?.(duration);
+    } else for (const state of roles) dispatcher?.dispatch({ type: 'reset', mediaType: state.track.role, reason: 'seek' });
+    for (const state of roles) {
+      if (!this.current() || this.frozen) return;
+      const page = state.page; state.page = null;
+      page?.queue.cancel();
+      if (!this.current() || this.frozen) return;
+      const pipeline = this.pipeline(state.track.role);
+      pipeline?.reset();
+      state.releaseEnd = pipeline?.holdTrackEnd() ?? null;
+    }
+    this.wake();
+  }
+
   endInput(role: Role): void {
     if (role === 'video' && this.activeVideo) { this.activeVideo.endInput(role); return; }
     const state = this.roles.get(role);
@@ -778,18 +807,22 @@ export class LocSeekPlayback {
       }
     } else if (video?.anchor && video.selected) {
       const chosen = video.selected.selected.sourceTimestamp;
-      numerator = (chosen.ticks * video.anchor.ticksPerSecond - video.anchor.ticks * chosen.ticksPerSecond) * 1_000_000n;
+      // Each anchor is dated by its own entry, V and A (ms): the boundary moves
+      // by V - A in audio source time, the offset to the video clock by A - V.
+      const lead = BigInt(this.options.index.get('video')!.mediaPts - this.options.index.get('audio')!.mediaPts) * 1000n;
       denominator = chosen.ticksPerSecond * video.anchor.ticksPerSecond;
-      this.audioOffset = sourceUs(video.anchor) - anchor;
+      numerator = (chosen.ticks * video.anchor.ticksPerSecond - video.anchor.ticks * chosen.ticksPerSecond) * 1_000_000n + lead * denominator;
+      this.audioOffset = sourceUs(video.anchor) - anchor - lead;
     } else {
       const exact = nativeTimeUs(this.options.targetMs)!;
       denominator = exact.denominator * 1000n;
-      numerator = exact.numerator - BigInt(this.options.mediaPts) * 1_000_000n * exact.denominator
+      numerator = exact.numerator - BigInt(this.options.index.get('audio')!.mediaPts) * 1_000_000n * exact.denominator
         + (this.options.timestampRounding === 'nearest' ? 500n * denominator : 0n);
     }
     if (!state.resume) this.audioBoundary = shiftedSourceUs(state.anchor!, numerator!, denominator!);
     const schedule = (raw: bigint, offset: number) => {
       if (!this.current() || this.frozen) return null;
+      if (this.restartingAudio) { this.restartingAudio = false; this.graph!.pipelines.syncController.setAudioReference(raw + this.audioOffset); }
       // Inactive retention is not scheduling evidence. The same context is
       // queried again by the actual output only after reference establishment.
       if (!this.adopted || !this.graph!.pipelines.syncController.hasReference) return this.options.clock.now();
@@ -838,7 +871,7 @@ export class LocSeekPlayback {
 
   private observeIndexedSample(state: RoleState, object: Extract<MoqtObject, { kind: 'data' }>, source: SourceTimestamp | undefined,
     headers?: LocHeaders): void {
-    const entries = this.options.getTimelineEntries();
+    const entries = this.options.index.get(state.track.role)!.getTimelineEntries();
     this.assertCurrent();
     if (!entries) return;
     let sample: SourceTimestamp | undefined, key: string | undefined;
@@ -948,10 +981,10 @@ export class LocSeekPlayback {
   private activateAudio(): void {
     if (!this.adopted || !this.playing || !this.current() || this.frozen
         || this.output && !this.output.firstPresented && this.options.resume?.reference !== 'audio') return;
-    if (!this.output && !this.graph!.pipelines.syncController.hasReference && this.audioBoundary !== null) this.graph!.pipelines.syncController.setAudioReference(this.audioBoundary);
+    if (!this.restartingAudio && !this.output && !this.graph!.pipelines.syncController.hasReference && this.audioBoundary !== null) this.graph!.pipelines.syncController.setAudioReference(this.audioBoundary);
     if (this.current()) this.graph?.audioPreparation?.activate();
   }
-  private reportPosition(time: number, location: Options['location']): void {
+  private reportPosition(time: number, location: LocVideoRolePreparation['location']): void {
     if (!this.current() || this.positioned) return;
     this.positioned = true;
     if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
